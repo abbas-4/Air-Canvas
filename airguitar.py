@@ -1,7 +1,8 @@
 import math
-import os
 import time
 import wave
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import cv2
 import mediapipe as mp
@@ -16,68 +17,63 @@ from handtracker import (CAM_INDEX, WIDTH, HEIGHT, BONE, HAND_MODEL, HAND_URL,
 # low to high, these always sound good together
 NOTES = ["A2", "C3", "D3", "E3", "G3", "A3", "C4", "D4", "E4", "G4", "A4"]
 STRING_COLOR = (120, 200, 255)
+HELP = ("pinch both hands, pull apart, let go = new string    pinch an end = resize    "
+        "peace sign = clear    Q quit")
 
 SHORTEST = 100       # pixels, anything smaller is not a string
 MIN_SPEED = 1.0      # hand lengths per second, slower than this is just a shaky hand
 FULL_SPEED = 12.0
 MAX_JUMP = 3.0       # hand lengths in one frame, more than this is a tracking mistake
-CLEAR_HOLD = 0.5     # seconds to hold a peace sign
+CLEAR_HOLD = 15      # frames to hold a peace sign, about half a second
+GRAB = 0.5           # hand lengths, how close a pinch has to be to grab an end
+TOGETHER = 0.25      # seconds, two pinches this close mean a new string, not a grab
 
 
 class Guitar:
     """Plays the recorded guitar notes, as many at once as needed."""
 
     def __init__(self):
-        self.sounds = [self.load(name) for name in NOTES]
-        self.playing = []
-        self.stream = sd.OutputStream(samplerate=44100, channels=1,
-                                      latency="low", callback=self.fill)
+        self.sounds, self.playing = [], []
+        for name in NOTES:
+            with wave.open(str(Path(__file__).with_name("sounds") / f"{name}.wav")) as f:
+                self.sounds.append(np.frombuffer(f.readframes(f.getnframes()), np.int16) / 32768)
+        self.stream = sd.OutputStream(44100, channels=1, latency="low", callback=self.fill)
         self.stream.start()
 
-    def load(self, name):
-        folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sounds")
-        with wave.open(os.path.join(folder, name + ".wav")) as f:
-            data = np.frombuffer(f.readframes(f.getnframes()), dtype=np.int16)
-        return data.astype(np.float32) / 32768
-
     def pluck(self, note, volume):
-        self.playing.append([self.sounds[note] * volume, 0])
+        self.playing.append([self.sounds[note] * volume])
 
     def fill(self, out, frames, time_info, status):
         out[:] = 0
         for voice in list(self.playing):
-            sound, pos = voice
-            chunk = sound[pos:pos + frames]
+            chunk, voice[0] = voice[0][:frames], voice[0][frames:]
             out[:len(chunk), 0] += chunk
-            voice[1] += frames
         # every sound is the same length, so the oldest one always ends first
-        while self.playing and self.playing[0][1] >= len(self.playing[0][0]):
+        while self.playing and not len(self.playing[0][0]):
             self.playing.pop(0)
         np.tanh(out, out=out)       # keeps loud strums from crackling
 
 
 class String:
-    def __init__(self, a, b, note):
-        self.a, self.b, self.note = a, b, note
-        self.hit = 0.0
-        self.power = 0.0
+    def __init__(self, a, b):
+        self.ends, self.hit, self.power = [a, b], 0.0, 0.0
+
+    @property
+    def note(self):
+        """Long strings are low, short strings are high, like a real one."""
+        t = (dist(*self.ends) - SHORTEST) / (0.7 * WIDTH - SHORTEST)
+        return round((1 - min(max(t, 0), 1)) * (len(NOTES) - 1))
 
     def draw(self, frame, now):
         age = now - self.hit
         swing = 22 * self.power * math.exp(-3 * age) * math.sin(age * 45)
-        length = dist(self.a, self.b)
-        nx = -(self.b[1] - self.a[1]) / length
-        ny = (self.b[0] - self.a[0]) / length
-        pts = []
-        for i in range(25):
-            t = i / 24
-            off = swing * math.sin(math.pi * t)
-            pts.append((self.a[0] + (self.b[0] - self.a[0]) * t + nx * off,
-                        self.a[1] + (self.b[1] - self.a[1]) * t + ny * off))
-        cv2.polylines(frame, [np.array(pts, dtype=np.int32)], False,
-                      STRING_COLOR, 2, cv2.LINE_AA)
-        cv2.circle(frame, self.a, 4, BONE, -1, cv2.LINE_AA)
-        cv2.circle(frame, self.b, 4, BONE, -1, cv2.LINE_AA)
+        a, b = np.array(self.ends)
+        t = np.linspace(0, 1, 25)[:, None]
+        sideways = np.array([a[1] - b[1], b[0] - a[0]]) / dist(a, b)
+        pts = a + (b - a) * t + sideways * swing * np.sin(np.pi * t)
+        cv2.polylines(frame, [pts.astype(np.int32)], False, STRING_COLOR, 2, cv2.LINE_AA)
+        for end in self.ends:
+            cv2.circle(frame, end, 4, BONE, -1, cv2.LINE_AA)
 
 
 def side(a, b, p):
@@ -90,83 +86,100 @@ def crosses(p0, p1, a, b):
 
 def peace_sign(pts):
     """A finger is up when its tip is farther from the wrist than its middle joint."""
-    up = [dist(pts[0], pts[tip]) > dist(pts[0], pts[tip - 2]) for tip in (8, 12, 16, 20)]
-    return up == [True, True, False, False]
+    return [dist(pts[0], pts[tip]) > dist(pts[0], pts[tip - 2])
+            for tip in (8, 12, 16, 20)] == [True, True, False, False]
 
 
-def note_for(length, w):
-    """Long strings are low, short strings are high, like a real one."""
-    t = (length - SHORTEST) / (0.7 * w - SHORTEST)
-    t = min(max(t, 0.0), 1.0)
-    return round((1 - t) * (len(NOTES) - 1))
+def name_hands(found, before):
+    """Left and right get mixed up when hands are close, so go by where each one last was."""
+    def moved(names):
+        return sum(dist(pts[9], before[n][9]) if n in before else WIDTH / 3
+                   for n, pts in zip(names, found))
+    return dict(zip(min((0, 1), (1, 0), key=moved), found))
 
 
 class AirGuitar:
-    WINDOW = "Air Guitar"
-
     def __init__(self, guitar):
         self.guitar = guitar
         self.strings = []
-        self.hands = {}
+        self.hands = Hand(0), Hand(1)
         self.last = {}          # where each index finger was in the last frame
-        self.stretch = None     # the string being pulled out right now
-        self.peace = {}         # when each hand started its peace sign
+        self.stretch = None     # both ends of the string being pulled out right now
+        self.held = None        # (hand, string, which end, since when) while resizing
+        self.peace = 0          # how many frames the peace sign has been up
 
     def pluck(self, string, volume, now):
         self.guitar.pluck(string.note, volume)
         string.hit, string.power = now, volume
 
-    def update(self, seen, now, w):
-        """seen is {hand name: its 21 points}"""
-        pinching = [pts[8] for label, pts in seen.items()
-                    if self.hands.setdefault(label, Hand(label)).classify(pts) == "draw"]
-        self.peace = {label: self.peace.get(label, now) for label, pts in seen.items()
-                      if peace_sign(pts) and not self.hands[label].pinching}
+    def grab(self, name, pts, now):
+        def gap(end):
+            return dist(pts[8], end[0].ends[end[1]])
+        end = min(((s, i) for s in self.strings for i in (0, 1)), key=gap, default=None)
+        if end and gap(end) < GRAB * hand_scale(pts):
+            self.held = name, *end, now
 
-        if len(pinching) == 2:
-            self.stretch = pinching
+    def update(self, seen, now):
+        """seen is {0 or 1: that hand's 21 points}"""
+        pinches = []
+        for name, pts in seen.items():
+            was_pinching = self.hands[name].pinching
+            if self.hands[name].classify(pts) == "draw":
+                pinches.append(pts[8])
+                if was_pinching or self.stretch:
+                    continue
+                if not self.held:
+                    self.grab(name, pts, now)
+                elif now - self.held[3] < TOGETHER:
+                    self.held = None
+
+        if self.held and self.held[0] in seen:
+            name, string, i, since = self.held
+            if not self.hands[name].pinching:
+                self.held = None
+            elif now - since > TOGETHER and dist(seen[name][8], string.ends[1 - i]) > SHORTEST:
+                string.ends[i] = seen[name][8]
+
+        if len(pinches) == 2 and not self.held:
+            self.stretch = pinches
         elif self.stretch and len(seen) != 1:       # one hand missing: wait for it
-            a, b = self.stretch
-            self.stretch = None
-            if dist(a, b) > SHORTEST:
-                string = String(a, b, note_for(dist(a, b), w))
+            string, self.stretch = String(*self.stretch), None
+            if dist(*string.ends) > SHORTEST:
                 self.strings.append(string)
                 self.pluck(string, 0.5, now)
 
-        for label, pts in seen.items():
-            tip = pts[8]
-            if self.hands[label].pinching or self.stretch:
-                self.last.pop(label, None)
+        up = not pinches and any(map(peace_sign, seen.values()))
+        self.peace = self.peace + 1 if up else 0
+
+        last, self.last = self.last, {}
+        for name, pts in seen.items():
+            # while one hand holds a string the other always plays, even if it looks pinched
+            busy = name == self.held[0] if self.held else self.hands[name].pinching
+            if busy or self.stretch:
                 continue
-            if label in self.last:
-                old, old_t = self.last[label]
-                moved = dist(tip, old) / hand_scale(pts)
-                speed = moved / max(now - old_t, 1e-3)
-                if speed > MIN_SPEED and moved < MAX_JUMP:
-                    for s in self.strings:
-                        if now - s.hit > 0.1 and crosses(old, tip, s.a, s.b):
-                            self.pluck(s, min(max(speed / FULL_SPEED, 0.25), 1.0), now)
-                            self.peace.pop(label, None)     # strumming, not a peace sign
-            self.last[label] = (tip, now)
+            self.last[name] = pts[8], now
+            old, old_t = last.get(name, (pts[8], now))
+            moved = dist(pts[8], old) / hand_scale(pts)
+            speed = moved / max(now - old_t, 1e-3)
+            for s in self.strings:
+                if (speed > MIN_SPEED and moved < MAX_JUMP and now - s.hit > 0.1
+                        and crosses(old, pts[8], *s.ends)):
+                    self.pluck(s, min(max(speed / FULL_SPEED, 0.25), 1.0), now)
+                    self.peace = 0      # strumming, not a peace sign
 
-        for label in list(self.last):
-            if label not in seen:
-                del self.last[label]
-
-        if any(now - start > CLEAR_HOLD for start in self.peace.values()):
+        if self.peace > CLEAR_HOLD:
             self.strings = []
 
     def draw(self, frame, seen, now):
         for pts in seen.values():
-            for i in (4, 8, 12, 16, 20):        # fingertips, index is the one that plays
-                cv2.circle(frame, pts[i], 14 if i == 8 else 7, BONE, 2 if i == 8 else 1,
-                           cv2.LINE_AA)
+            cv2.circle(frame, pts[8], 14, BONE, 2, cv2.LINE_AA)     # the finger that plays
+            for i in (4, 12, 16, 20):
+                cv2.circle(frame, pts[i], 7, BONE, 1, cv2.LINE_AA)
         for s in self.strings:
             s.draw(frame, now)
         if self.stretch:
             cv2.line(frame, *self.stretch, STRING_COLOR, 1, cv2.LINE_AA)
-        cv2.putText(frame, "pinch both hands, pull apart, let go = new string    "
-                           "peace sign = clear    Q quit", (14, frame.shape[0] - 16),
+        cv2.putText(frame, HELP, (14, frame.shape[0] - 16),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, BONE, 1, cv2.LINE_AA)
 
     def run(self):
@@ -183,36 +196,35 @@ class AirGuitar:
             raise SystemExit(f"Could not open camera {CAM_INDEX}. Try another CAM_INDEX.")
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, WIDTH)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, HEIGHT)
+        before = {}
 
-        frame_idx = 0
-        with vision.HandLandmarker.create_from_options(options) as tracker:
-            while True:
-                ok, frame = cap.read()
-                if not ok:
-                    break
-                frame = cv2.flip(frame, 1)
-                h, w = frame.shape[:2]
-                image = mp.Image(image_format=mp.ImageFormat.SRGB,
-                                 data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        def look(frame_idx):
+            """Reads one camera frame and finds the hands in it."""
+            ok, frame = cap.read()
+            if not ok:
+                return None
+            now = time.time()
+            frame = cv2.flip(frame, 1)
+            h, w = frame.shape[:2]
+            image = mp.Image(image_format=mp.ImageFormat.SRGB,
+                             data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            found = tracker.detect_for_video(image, frame_idx * 33).hand_landmarks
+            seen = name_hands([[(int(p.x * w), int(p.y * h)) for p in lm] for lm in found], before)
+            before.update(seen)
+            return frame, seen, now
+
+        # the next frame is read while this one is shown, otherwise the camera skips frames
+        with vision.HandLandmarker.create_from_options(options) as tracker, \
+                ThreadPoolExecutor(1) as camera:
+            frame_idx, key, coming = 1, -1, camera.submit(look, 1)
+            while key not in (ord("q"), 27) and (got := coming.result()):
                 frame_idx += 1
-                result = tracker.detect_for_video(image, frame_idx * 33)
-
-                seen = {}
-                for lm, side_info in zip(result.hand_landmarks, result.handedness):
-                    label = side_info[0].category_name
-                    if label in seen:
-                        label += "2"
-                    seen[label] = [(int(p.x * w), int(p.y * h)) for p in lm]
-
-                now = time.time()
-                self.update(seen, now, w)
-                self.draw(frame, seen, now)
-                cv2.imshow(self.WINDOW, frame)
-
+                coming = camera.submit(look, frame_idx)
+                self.update(*got[1:])
+                self.draw(got[0], got[1], time.time())
+                cv2.imshow("Air Guitar", got[0])
                 key = cv2.waitKey(1) & 0xFF
-                if key in (ord("q"), 27):
-                    break
-                elif key == ord("c"):
+                if key == ord("c"):
                     self.strings = []
 
         cap.release()
