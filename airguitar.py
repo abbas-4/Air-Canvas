@@ -20,6 +20,7 @@ STRING_COLOR = (120, 200, 255)
 HELP = ("pinch both hands, pull apart, let go = new string    pinch an end = resize    "
         "peace sign = clear    Q quit")
 
+TIPS = 4, 8, 12, 16, 20      # thumb to pinky
 SHORTEST = 100       # pixels, anything smaller is not a string
 MIN_SPEED = 1.0      # hand lengths per second, slower than this is just a shaky hand
 FULL_SPEED = 12.0
@@ -84,10 +85,9 @@ def crosses(p0, p1, a, b):
     return side(a, b, p0) != side(a, b, p1) and side(p0, p1, a) != side(p0, p1, b)
 
 
-def peace_sign(pts):
+def fingers_up(pts):
     """A finger is up when its tip is farther from the wrist than its middle joint."""
-    return [dist(pts[0], pts[tip]) > dist(pts[0], pts[tip - 2])
-            for tip in (8, 12, 16, 20)] == [True, True, False, False]
+    return [tip for tip in TIPS[1:] if dist(pts[0], pts[tip]) > dist(pts[0], pts[tip - 2])]
 
 
 def name_hands(found, before):
@@ -103,7 +103,7 @@ class AirGuitar:
         self.guitar = guitar
         self.strings = []
         self.hands = Hand(0), Hand(1)
-        self.last = {}          # where each index finger was in the last frame
+        self.last = {}          # where each open finger was in the last frame
         self.stretch = None     # both ends of the string being pulled out right now
         self.held = None        # (hand, string, which end, since when) while resizing
         self.peace = 0          # how many frames the peace sign has been up
@@ -148,7 +148,7 @@ class AirGuitar:
                 self.strings.append(string)
                 self.pluck(string, 0.5, now)
 
-        up = not pinches and any(map(peace_sign, seen.values()))
+        up = not pinches and any(fingers_up(pts) == [8, 12] for pts in seen.values())
         self.peace = self.peace + 1 if up else 0
 
         last, self.last = self.last, {}
@@ -157,24 +157,27 @@ class AirGuitar:
             busy = name == self.held[0] if self.held else self.hands[name].pinching
             if busy or self.stretch:
                 continue
-            self.last[name] = pts[8], now
-            old, old_t = last.get(name, (pts[8], now))
-            moved = dist(pts[8], old) / hand_scale(pts)
-            speed = moved / max(now - old_t, 1e-3)
-            for s in self.strings:
-                if (speed > MIN_SPEED and moved < MAX_JUMP and now - s.hit > 0.1
-                        and crosses(old, pts[8], *s.ends)):
-                    self.pluck(s, min(max(speed / FULL_SPEED, 0.25), 1.0), now)
-                    self.peace = 0      # strumming, not a peace sign
+            up = fingers_up(pts)
+            # a tucked thumb is hard to spot, but the ring finger is always folded with it
+            for tip in up + [4] * (16 in up):
+                self.last[name, tip] = pts[tip], now
+            for tip in TIPS:
+                old, old_t = last.get((name, tip), (pts[tip], now))
+                moved = dist(pts[tip], old) / hand_scale(pts)
+                speed = moved / max(now - old_t, 1e-3)
+                for s in self.strings:
+                    if (speed > MIN_SPEED and moved < MAX_JUMP and now - s.hit > 0.1
+                            and crosses(old, pts[tip], *s.ends)):
+                        self.pluck(s, min(max(speed / FULL_SPEED, 0.25), 1.0), now)
+                        self.peace = 0      # strumming, not a peace sign
 
         if self.peace > CLEAR_HOLD:
             self.strings = []
 
     def draw(self, frame, seen, now):
         for pts in seen.values():
-            cv2.circle(frame, pts[8], 14, BONE, 2, cv2.LINE_AA)     # the finger that plays
-            for i in (4, 12, 16, 20):
-                cv2.circle(frame, pts[i], 7, BONE, 1, cv2.LINE_AA)
+            for tip in TIPS:
+                cv2.circle(frame, pts[tip], 10, BONE, 2, cv2.LINE_AA)
         for s in self.strings:
             s.draw(frame, now)
         if self.stretch:
